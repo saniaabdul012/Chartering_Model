@@ -6,6 +6,7 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from .postgres import Base
 import enum
+from datetime import datetime
 
 
 class VesselClass(str, enum.Enum):
@@ -223,3 +224,24 @@ class SyncRun(Base):
     status = Column(String(20), default="success")  # success | failed | skipped
     rows_upserted = Column(Integer, default=0)
     error = Column(Text, nullable=True)
+
+class RecommendationOutcome(Base):
+    __tablename__ = "recommendation_outcomes"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    recommendation_id = Column(
+        Integer,
+        ForeignKey("recommendations.id"),
+        nullable=False,
+        index=True
+    )
+
+    actual_freight_rate = Column(Float, nullable=True)
+    actual_total_cost_usd = Column(Float, nullable=False)
+    actual_delay_hours = Column(Float, nullable=True)
+
+    completed_at = Column(Date, nullable=True)
+    outcome_notes = Column(Text, nullable=True)
+
+    recorded_at = Column(DateTime, default=datetime.utcnow)

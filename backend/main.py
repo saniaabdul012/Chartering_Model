@@ -21,8 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from database.postgres import get_db, init_db, engine
 from database.models_db import (
     FreightRate, Port, Vessel, PortCongestion, CargoRequirement,
-    Contract, Forecast, Recommendation
-)
+    Contract, Forecast, Recommendation, RecommendationOutcome)
 from data.preprocessing import (
     load_freight_rates, load_commodity_prices, load_bunker_prices,
     load_congestion, load_vessels, load_ports, load_contracts,
@@ -39,6 +38,7 @@ from risk.risk_engine import RiskEngine
 from optimization.optimizer import CharteringOptimizer
 from optimization.timing import TimingAdvisor
 import numpy as np
+from memory.hindsight_service import hindsight_memory
 
 def to_serializable(val):
     if isinstance(val, dict):
@@ -107,7 +107,7 @@ class OptimizationRequest(BaseModel):
 
 def resolve_current_rate(db: Session, origin: str, destination: str,
                          vessel_class: str = "panamax"):
-    """Return (rate, source). Always live market last close — no user override."""
+    """Return (rate, source). Always live market last close â€” no user override."""
     route = f"{origin}-{destination}"
     try:
         live_df = fetch_freight_realtime(db, route=route, vessel_class=vessel_class)
@@ -124,9 +124,9 @@ def resolve_current_rate(db: Session, origin: str, destination: str,
     return 22.0, "fallback"
 
 
-# ── Fleet helpers: cargo_quantity is the TOTAL program quantity per lifting
+# â”€â”€ Fleet helpers: cargo_quantity is the TOTAL program quantity per lifting
 # cycle; num_ships splits it into per-ship parcels the optimizer can price
-# with its existing single-vessel math (num_ships=1 == legacy behaviour). ──
+# with its existing single-vessel math (num_ships=1 == legacy behaviour). â”€â”€
 REF_PARCEL_MT = 75000.0  # typical Panamax parcel used for suggestions
 
 
@@ -148,7 +148,7 @@ def split_cargo(total_quantity: float, num_ships: int):
 def suggest_fleet(total_quantity: float, ref_capacity: float = REF_PARCEL_MT):
     """Suggest ship count so each parcel fits a typical vessel.
 
-    Returns {suggested_ships, per_ship_quantity, ...}. Pure math helper —
+    Returns {suggested_ships, per_ship_quantity, ...}. Pure math helper â€”
     the /optimize response refines it with the winning vessel's capacity.
     """
     try:
@@ -190,6 +190,12 @@ class RecommendationAction(BaseModel):
     action: str = Field(..., pattern="^(approve|modify|reject)$")
     notes: Optional[str] = None
 
+class OutcomeRequest(BaseModel):
+    actual_total_cost_usd: float
+    actual_freight_rate: Optional[float] = None
+    actual_delay_hours: Optional[float] = None
+    completed_at: Optional[date] = None
+    outcome_notes: Optional[str] = None
 
 _scheduler = None
 
@@ -199,12 +205,12 @@ def _start_background_sync():
     hourly AIS-derived congestion snapshot. All jobs fail soft."""
     global _scheduler
     if os.getenv("SYNC_DAILY", "true").lower() not in ("1", "true", "yes"):
-        print("[SYNC] SYNC_DAILY disabled — scheduler skipped.")
+        print("[SYNC] SYNC_DAILY disabled â€” scheduler skipped.")
         return
     try:
         from apscheduler.schedulers.background import BackgroundScheduler
     except Exception as e:
-        print(f"[SYNC] apscheduler not installed ({e}) — scheduler skipped.")
+        print(f"[SYNC] apscheduler not installed ({e}) â€” scheduler skipped.")
         return
     if _scheduler is not None:
         return
@@ -263,12 +269,12 @@ async def lifespan(app: FastAPI):
         count = db.query(FreightRate).count()
         db.close()
         if count == 0:
-            print("[STARTUP] Empty database — seeding synthetic baseline...")
+            print("[STARTUP] Empty database â€” seeding synthetic baseline...")
             from data.ingestion import seed_database
             seed_database()
             print("[STARTUP] Seeding complete.")
         else:
-            print(f"[STARTUP] Database has {count} freight rate records — skipping seed.")
+            print(f"[STARTUP] Database has {count} freight rate records â€” skipping seed.")
         # Backfill demo IMO/MMSI for vessels seeded before the AIS reconfigure.
         try:
             from database.models_db import Vessel
@@ -598,6 +604,8 @@ async def get_cost(request: CostRequest, db: Session = Depends(get_db)):
                     "other": cost.other_costs
                 }
             },
+            "reasoning": fleet_reasoning,
+            "historical_memories": historical_memories,
             "comparison": [
                 {
                     "type": c["type"],
@@ -655,7 +663,17 @@ async def optimize(request: OptimizationRequest, db: Session = Depends(get_db)):
         avg_delay = float(congestion_df["expected_delay_hours"].mean()) if not congestion_df.empty else 12
 
         bunker_avg = float(bunker_df["vlsfo_price"].mean()) if not bunker_df.empty else 400
+        # Retrieve relevant historical freight memories
+        memory_result = hindsight_memory.recall(
+            f"Freight recommendations and actual outcomes for "
+            f"{request.origin} to {request.destination}"
+        )
 
+        historical_memories = (
+            memory_result.get("memories", [])
+            if memory_result.get("success")
+            else []
+        )
         per_ship_qty, fleet_n = split_cargo(request.cargo_quantity, request.num_ships)
         optimizer = CharteringOptimizer()
         result = optimizer.optimize(
@@ -707,6 +725,11 @@ async def optimize(request: OptimizationRequest, db: Session = Depends(get_db)):
         _ref = _win_cap if _win_cap > 0 else REF_PARCEL_MT
         fleet_suggestion = suggest_fleet(request.cargo_quantity, _ref)
         fleet_reasoning = list(result.reasoning or [])
+        if historical_memories:
+            fleet_reasoning.append(
+                "Historical Hindsight context: "
+                + " | ".join(historical_memories[:3])
+            )
         if fleet_n > 1:
             fleet_reasoning.append(
                 f"Fleet plan: {fleet_n} ships x {per_ship_qty:,.0f} MT = "
@@ -718,14 +741,18 @@ async def optimize(request: OptimizationRequest, db: Session = Depends(get_db)):
                 f"Suggestion: {float(request.cargo_quantity or 0):,.0f} MT needs ~"
                 f"{fleet_suggestion['suggested_ships']} ships "
                 f"({fleet_suggestion['per_ship_quantity']:,.0f} MT each at ~"
-                f"{fleet_suggestion['reference_capacity']:,.0f} MT/ship) — "
+                f"{fleet_suggestion['reference_capacity']:,.0f} MT/ship) â€” "
                 f"raise 'Ships' to split the parcel."
             )
+
 
         rec_id = None
         if result.recommended_vessel.get("id"):
             from database.models_db import Port
-            port_row = db.query(Port).filter(Port.name == result.recommended_port).first()
+            port_row = db.query(Port).filter(
+                Port.name == result.recommended_port
+            ).first()
+
             if port_row is not None:
                 rec = Recommendation(
                     cargo_id=1,
@@ -742,10 +769,34 @@ async def optimize(request: OptimizationRequest, db: Session = Depends(get_db)):
                     reasoning=json.dumps(fleet_reasoning),
                     model_version="ensemble_v1"
                 )
+
                 db.add(rec)
                 db.commit()
                 db.refresh(rec)
                 rec_id = rec.id
+
+                # Store recommendation in Hindsight
+                try:
+                    hindsight_memory.retain({
+                        "type": "freight_recommendation",
+                        "recommendation_id": rec_id,
+                        "origin": request.origin,
+                        "destination": request.destination,
+                        "cargo_quantity": request.cargo_quantity,
+                        "current_rate": current_rate,
+                        "rate_source": rate_source,
+                        "recommended_action": result.recommended_action,
+                        "recommended_vessel": result.recommended_vessel,
+                        "recommended_port": result.recommended_port,
+                        "recommended_contract": result.recommended_contract,
+                        "expected_cost_usd": fleet_total,
+                        "expected_savings_usd": fleet_savings,
+                        "risk_score": result.risk_score,
+                        "confidence": result.confidence,
+                        "reasoning": fleet_reasoning
+                    })
+                except Exception as memory_error:
+                    print(f"Hindsight storage failed: {memory_error}")
 
         return to_serializable({
             "recommendation_id": rec_id,
@@ -834,7 +885,17 @@ async def run_scenario(request: ScenarioRequest, db: Session = Depends(get_db)):
             scenario_mods["congestion_change"] = request.congestion_change
         if request.delay_change_hours != 0:
             scenario_mods["delay_change_hours"] = request.delay_change_hours
+        # Retrieve relevant historical freight memories
+        memory_result = hindsight_memory.recall(
+            f"Freight recommendations and actual outcomes for "
+            f"{request.origin} to {request.destination}"
+        )
 
+        historical_memories = (
+            memory_result.get("memories", [])
+            if memory_result.get("success")
+            else []
+        )
         optimizer = CharteringOptimizer()
 
         base_result = optimizer.optimize(**base_params)
@@ -1121,7 +1182,7 @@ async def list_ports(db: Session = Depends(get_db)):
 async def list_contracts(db: Session = Depends(get_db)):
     contracts_df = load_contracts(db)
     # NULLs (e.g. spot duration_months) become NaN, which is not JSON
-    # compliant — normalize to None before serializing.
+    # compliant â€” normalize to None before serializing.
     contracts_df = contracts_df.astype(object).where(contracts_df.notnull(), None)
     return {"contracts": contracts_df.to_dict(orient="records"), "count": len(contracts_df)}
 
@@ -1247,7 +1308,74 @@ async def run_backtest(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/recommendation/{recommendation_id}/outcome")
+def record_recommendation_outcome(
+    recommendation_id: int,
+    outcome: OutcomeRequest,
+    db: Session = Depends(get_db)
+):
+    # Check whether recommendation exists
+    rec = db.query(Recommendation).filter(
+        Recommendation.id == recommendation_id
+    ).first()
 
+    if not rec:
+        raise HTTPException(
+            status_code=404,
+            detail="Recommendation not found"
+        )
+
+    # Save actual voyage outcome in database
+    new_outcome = RecommendationOutcome(
+        recommendation_id=recommendation_id,
+        actual_total_cost_usd=outcome.actual_total_cost_usd,
+        actual_freight_rate=outcome.actual_freight_rate,
+        actual_delay_hours=outcome.actual_delay_hours,
+        completed_at=outcome.completed_at,
+        outcome_notes=outcome.outcome_notes
+    )
+
+    db.add(new_outcome)
+    db.commit()
+    db.refresh(new_outcome)
+
+    # Store actual outcome in Hindsight memory
+    memory_result = hindsight_memory.retain({
+        "type": "actual_voyage_outcome",
+        "recommendation_id": recommendation_id,
+        "recommended_action": rec.action,
+        "expected_cost_usd": rec.expected_cost_usd,
+        "actual_cost_usd": outcome.actual_total_cost_usd,
+        "actual_freight_rate": outcome.actual_freight_rate,
+        "actual_delay_hours": outcome.actual_delay_hours,
+        "confidence": rec.confidence,
+        "outcome_notes": outcome.outcome_notes,
+        "completed_at": str(outcome.completed_at)
+    })
+
+    return {
+        "success": True,
+        "message": "Actual voyage outcome recorded",
+        "outcome_id": new_outcome.id,
+        "hindsight_memory": memory_result
+    }
+@app.get("/api/memory/recall")
+def recall_freight_memory(
+    origin: str,
+    destination: str
+):
+    query = (
+        f"Past freight recommendations and actual voyage outcomes "
+        f"for the route {origin} to {destination}"
+    )
+
+    result = hindsight_memory.recall(query)
+
+    return {
+        "success": result.get("success", False),
+        "route": f"{origin} to {destination}",
+        "historical_memories": result.get("memories", [])
+    }
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
